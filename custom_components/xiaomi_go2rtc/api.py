@@ -14,6 +14,7 @@ import logging
 from typing import Any
 
 import aiohttp
+import yaml
 
 from .const import (
     API_TIMEOUT,
@@ -103,15 +104,20 @@ class Go2RtcClient:
         """Return an absolute URL for an API path."""
         return f"{self.base_url}{path}"
 
-    async def _request(
+    async def _request_text(
         self,
         method: str,
         path: str,
         *,
         params: dict[str, Any] | None = None,
         data: dict[str, Any] | None = None,
-    ) -> Any:
-        """Perform an API request and return the decoded JSON body."""
+    ) -> str:
+        """Perform an API request and return the raw body.
+
+        This is the only place where the network is touched. The body is
+        returned as it came in, because go2rtc answers some endpoints with
+        YAML and others with JSON.
+        """
         timeout = aiohttp.ClientTimeout(total=API_TIMEOUT)
         try:
             async with self.session.request(
@@ -124,16 +130,30 @@ class Go2RtcClient:
                 body = await resp.text()
                 if resp.status >= 400:
                     raise Go2RtcError(f"{method} {path} -> {resp.status}: {body[:200]}")
-                if not body.strip():
-                    return None
-                try:
-                    return json.loads(body)
-                except ValueError:
-                    return body
+                return body
         except TimeoutError as err:
             raise Go2RtcError(f"timeout talking to go2rtc at {self.base_url}") from err
         except aiohttp.ClientError as err:
             raise Go2RtcError(f"cannot reach go2rtc at {self.base_url}") from err
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        data: dict[str, Any] | None = None,
+    ) -> Any:
+        """Perform an API request and return the decoded JSON body."""
+        body = await self._request_text(
+            method, path, params=params, data=data
+        )
+        if not body.strip():
+            return None
+        try:
+            return json.loads(body)
+        except ValueError:
+            return body
 
     async def get_version(self) -> dict[str, Any]:
         """Return go2rtc's own info, used to check reachability."""
@@ -143,12 +163,21 @@ class Go2RtcClient:
         return result
 
     async def get_config(self) -> dict[str, Any]:
-        """Return the current go2rtc configuration."""
-        result = await self._request("GET", "/api/config")
-        if not isinstance(result, dict):
+        """Return the current go2rtc configuration.
+
+        go2rtc answers /api/config with YAML, not JSON. The YAML is only
+        read here; go2rtc itself writes the file back, so the indentation it
+        uses is preserved.
+        """
+        body = await self._request_text("GET", "/api/config")
+        try:
+            parsed = yaml.safe_load(body)
+        except yaml.YAMLError as err:
+            raise Go2RtcError(f"cannot parse the go2rtc config: {err}") from err
+        if not isinstance(parsed, dict):
             raise Go2RtcError("unexpected response from go2rtc")
-        self._config = result
-        return result
+        self._config = parsed
+        return parsed
 
     async def get_streams(self) -> dict[str, Any]:
         """Return the known streams and their sources."""

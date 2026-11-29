@@ -90,7 +90,7 @@ async def test_the_full_flow_creates_an_entry(
     }
 
     with patch(
-        "custom_components.xiaomi_go2rtc.api.Go2RtcClient._request",
+        "custom_components.xiaomi_go2rtc.api.Go2RtcClient._request_text",
         _fake_request(routes),
     ):
         result = await _start(hass)
@@ -129,7 +129,7 @@ async def test_selecting_no_camera_is_rejected(
     }
 
     with patch(
-        "custom_components.xiaomi_go2rtc.api.Go2RtcClient._request",
+        "custom_components.xiaomi_go2rtc.api.Go2RtcClient._request_text",
         _fake_request(routes),
     ):
         result = await _start(hass)
@@ -155,7 +155,7 @@ async def test_the_login_step_is_shown_when_there_is_no_token(
     }
 
     with patch(
-        "custom_components.xiaomi_go2rtc.api.Go2RtcClient._request",
+        "custom_components.xiaomi_go2rtc.api.Go2RtcClient._request_text",
         _fake_request(routes),
     ):
         result = await _start(hass)
@@ -174,10 +174,13 @@ def _fake_request(routes: dict[str, Any]) -> Any:
     The route keys are written as ``GET /api/xiaomi``. The client calls the
     path without the leading slash, so the keys are normalised on both sides.
 
-    The real ``_request`` returns the parsed JSON body, not the raw text, so
-    the fake has to do the same.
+    The fake returns the raw body, because that is what the real client does.
+    /api/config is answered with YAML by go2rtc, the other endpoints with
+    JSON.
     """
     import json
+
+    import yaml
 
     def _key(method: str, path: str) -> str:
         """Build the route key of a request."""
@@ -188,7 +191,9 @@ def _fake_request(routes: dict[str, Any]) -> Any:
         method, _, path = route.partition(" ")
         normalised[_key(method.strip(), path)] = value
 
-    async def _request(self: Any, method: str, path: str, **kwargs: Any) -> Any:
+    async def _request_text(
+        self: Any, method: str, path: str, **kwargs: Any
+    ) -> str:
         # /api/xiaomi means two different things: without a user id it lists
         # the accounts, with one it lists the cameras. The route key carries
         # the query so the two do not collide.
@@ -208,12 +213,11 @@ def _fake_request(routes: dict[str, Any]) -> Any:
                 raise Go2RtcError(f"{key} not found")
 
         value = normalised[key]
-        body = value if isinstance(value, str) else json.dumps(value)
-        if not body.strip():
-            return None
-        try:
-            return json.loads(body)
-        except ValueError:
-            return body
+        if isinstance(value, str):
+            return value
+        if path.endswith("/api/config"):
+            # go2rtc answers the config endpoint with YAML
+            return yaml.safe_dump(value)
+        return json.dumps(value)
 
-    return _request
+    return _request_text

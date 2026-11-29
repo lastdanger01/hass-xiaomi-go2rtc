@@ -58,7 +58,7 @@ def fake_go2rtc() -> Any:
     refresh fall through to the real network.
     """
     with patch(
-        "custom_components.xiaomi_go2rtc.api.Go2RtcClient._request",
+        "custom_components.xiaomi_go2rtc.api.Go2RtcClient._request_text",
         _fake_request(ROUTES),
     ):
         yield
@@ -94,7 +94,15 @@ def config_entry(hass: HomeAssistant) -> MockConfigEntry:
 
 
 def _fake_request(routes: dict[str, Any]) -> Any:
-    """Return a replacement for the client's request method."""
+    """Return a replacement for the client's request method.
+
+    The fake returns the raw body, because that is what the real client does.
+    /api/config is answered with YAML by go2rtc, the other endpoints with
+    JSON.
+    """
+    import json
+
+    import yaml
 
     def _key(method: str, path: str) -> str:
         """Build the route key of a request."""
@@ -105,27 +113,31 @@ def _fake_request(routes: dict[str, Any]) -> Any:
         method, _, path = route.partition(" ")
         normalised[_key(method.strip(), path)] = value
 
-    async def _request(self: Any, method: str, path: str, **kwargs: Any) -> Any:
+    async def _request_text(
+        self: Any, method: str, path: str, **kwargs: Any
+    ) -> str:
         key = _key(method, path)
         params = kwargs.get("params") or {}
         if path.endswith("/api/xiaomi"):
             key = f"{key}?id" if params.get("id") else f"{key}?plain"
 
         if key not in normalised:
-            from custom_components.xiaomi_go2rtc.api import Go2RtcError
+            fallback = _key(method, path)
+            if fallback in normalised:
+                key = fallback
+            else:
+                from custom_components.xiaomi_go2rtc.api import Go2RtcError
 
-            raise Go2RtcError(f"{key} not found")
+                raise Go2RtcError(f"{key} not found")
 
         value = normalised[key]
-        body = value if isinstance(value, str) else json.dumps(value)
-        if not body.strip():
-            return None
-        try:
-            return json.loads(body)
-        except ValueError:
-            return body
+        if isinstance(value, str):
+            return value
+        if path.endswith("/api/config"):
+            return yaml.safe_dump(value)
+        return json.dumps(value)
 
-    return _request
+    return _request_text
 
 
 async def _setup(
