@@ -13,6 +13,7 @@ CONF_REGION: Final = "region"
 CONF_RTSP_URL: Final = "rtsp_url"
 CONF_CAMERAS: Final = "cameras"
 CONF_STREAM_PREFIX: Final = "stream_prefix"
+CONF_USER_ID: Final = "user_id"
 
 DEFAULT_REGION: Final = "cn"
 DEFAULT_GO2RTC_URL: Final = "http://localhost:1984"

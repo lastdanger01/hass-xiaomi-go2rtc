@@ -21,6 +21,11 @@ CAMERA_URL = (
     "?did=2000000002&model=chuangmi.camera.ipc019"
 )
 
+OTHER_CAMERA_URL = (
+    "xiaomi://1000000001:cn@192.0.2.161"
+    "?did=2000000003&model=mijia.camera.v3"
+)
+
 
 @pytest.fixture
 def xiaomi_sources() -> dict[str, Any]:
@@ -221,3 +226,61 @@ def _fake_request(routes: dict[str, Any]) -> Any:
         return json.dumps(value)
 
     return _request_text
+
+
+async def test_several_cameras_can_be_selected(
+    hass: HomeAssistant, xiaomi_sources: dict[str, Any]
+) -> None:
+    """More than one camera can be picked, and all of them are stored."""
+    routes = {
+        "GET /api": {"version": "1.9.15"},
+        "GET /api/xiaomi?id": xiaomi_sources,
+        "GET /api/xiaomi?plain": ["1000000001"],
+        "GET /api/config": {"streams": {}},
+        "GET /api/streams": {},
+    }
+
+    with patch(
+        "custom_components.xiaomi_go2rtc.api.Go2RtcClient._request_text",
+        _fake_request(routes),
+    ):
+        result = await _start(hass)
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            {CONF_GO2RTC_URL: "http://192.0.2.42:1984", CONF_REGION: "cn"},
+        )
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {CONF_CAMERAS: [CAMERA_URL, OTHER_CAMERA_URL]}
+        )
+
+    assert result["type"] is data_entry_flow.FlowResultType.CREATE_ENTRY
+    cameras = result["data"][CONF_CAMERAS]
+    assert len(cameras) == 2
+    assert {camera["did"] for camera in cameras} == {"2000000002", "2000000003"}
+
+
+async def test_the_cameras_step_offers_every_camera(
+    hass: HomeAssistant, xiaomi_sources: dict[str, Any]
+) -> None:
+    """The camera step lists every camera of the account."""
+    routes = {
+        "GET /api": {"version": "1.9.15"},
+        "GET /api/xiaomi?id": xiaomi_sources,
+        "GET /api/xiaomi?plain": ["1000000001"],
+    }
+
+    with patch(
+        "custom_components.xiaomi_go2rtc.api.Go2RtcClient._request_text",
+        _fake_request(routes),
+    ):
+        result = await _start(hass)
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            {CONF_GO2RTC_URL: "http://192.0.2.42:1984", CONF_REGION: "cn"},
+        )
+
+    assert result["step_id"] == "cameras"
+    schema = result["data_schema"].schema
+    field = next(key for key in schema if str(key) == CONF_CAMERAS)
+    # the value behind the key is the multi_select marker, it carries the options
+    assert set(schema[field].options) == {CAMERA_URL, OTHER_CAMERA_URL}

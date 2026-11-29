@@ -164,7 +164,7 @@ async def test_the_camera_is_created(
 
     state = hass.states.get(entries[0].entity_id)
     assert state is not None
-    assert state.attributes[ATTR_STREAM_NAME] == "xiaomi_cam161"
+    assert state.attributes[ATTR_STREAM_NAME] == "xiaomi_cam2000000003"
     assert state.attributes[ATTR_DID] == "2000000003"
     assert state.attributes[ATTR_MODEL] == "mijia.camera.v3"
     assert state.attributes[ATTR_CAMERA_IP] == "192.0.2.161"
@@ -186,7 +186,7 @@ async def test_the_stream_source_is_the_rtsp_url(
 
     source = await async_get_stream_source(hass, entity_id)
 
-    assert source == "rtsp://192.0.2.42:8554/xiaomi_cam161"
+    assert source == "rtsp://192.0.2.42:8554/xiaomi_cam2000000003"
 
 
 async def test_the_webrtc_url_is_built_from_the_api_url(
@@ -195,8 +195,8 @@ async def test_the_webrtc_url_is_built_from_the_api_url(
     """The WebSocket URL is the go2rtc API URL in its websocket form."""
     coordinator = await _setup(hass, config_entry)
 
-    assert coordinator.webrtc_ws_url("xiaomi_cam161") == (
-        "ws://192.0.2.42:1984/api/ws?src=xiaomi_cam161"
+    assert coordinator.webrtc_ws_url("xiaomi_cam2000000003") == (
+        "ws://192.0.2.42:1984/api/ws?src=xiaomi_cam2000000003"
     )
 
 
@@ -207,8 +207,8 @@ async def test_an_https_api_url_becomes_a_websocket_url(
     coordinator = await _setup(hass, config_entry)
     coordinator.go2rtc_url = "https://go2rtc.example.com"
 
-    assert coordinator.webrtc_ws_url("xiaomi_cam161") == (
-        "wss://go2rtc.example.com/api/ws?src=xiaomi_cam161"
+    assert coordinator.webrtc_ws_url("xiaomi_cam2000000003") == (
+        "wss://go2rtc.example.com/api/ws?src=xiaomi_cam2000000003"
     )
 
 
@@ -232,7 +232,7 @@ async def test_the_camera_image_comes_from_go2rtc(
         image = await camera.async_camera_image()
 
     assert image == b"JPEGDATA"
-    get_frame.assert_called_once_with("xiaomi_cam161")
+    get_frame.assert_called_once_with("xiaomi_cam2000000003")
 
 
 async def test_the_camera_implements_webrtc_natively(
@@ -285,7 +285,7 @@ async def test_the_stream_is_created_in_go2rtc(
         with patch.object(coordinator.client, "set_stream_sources") as set_sources:
             await coordinator.async_refresh()
 
-    set_sources.assert_called_once_with("xiaomi_cam161", [CAMERA_URL])
+    set_sources.assert_called_once_with("xiaomi_cam2000000003", [CAMERA_URL])
 
 
 async def test_an_existing_stream_is_not_overwritten(
@@ -299,7 +299,7 @@ async def test_an_existing_stream_is_not_overwritten(
     coordinator = await _setup(hass, config_entry)
 
     existing = {
-        "xiaomi_cam161": [
+        "xiaomi_cam2000000003": [
             "xiaomi://192.0.2.161?sign=resolved",
             "xiaomi://1000000001:cn@192.0.2.161?did=2000000003",
         ]
@@ -312,3 +312,114 @@ async def test_an_existing_stream_is_not_overwritten(
             await coordinator.async_refresh()
 
     set_sources.assert_not_called()
+
+
+async def test_only_the_selected_cameras_become_entities(
+    hass: HomeAssistant, config_entry: MockConfigEntry
+) -> None:
+    """A camera the user did not pick does not get an entity.
+
+    The account of the user may hold more cameras than the ones they want in
+    Home Assistant. Only the selected ones may show up.
+    """
+    hass.config_entries.async_update_entry(
+        config_entry,
+        data={
+            **config_entry.data,
+            "cameras": [
+                {
+                    "name": "客廳摄像机",
+                    "url": CAMERA_URL,
+                    "info": "ip: 192.0.2.161, mac: AA:BB:CC:DD:EE:FF",
+                    "ip": "192.0.2.161",
+                    "mac": "AA:BB:CC:DD:EE:FF",
+                    "did": "2000000003",
+                    "model": "mijia.camera.v3",
+                }
+            ],
+        },
+    )
+
+    other = {
+        "sources": [
+            {
+                "name": "客廳摄像机",
+                "info": "ip: 192.0.2.161, mac: AA:BB:CC:DD:EE:FF",
+                "url": CAMERA_URL,
+            },
+            {
+                "name": "摄像机2",
+                "info": "ip: 192.0.2.158, mac: 11:22:33:44:55:66",
+                "url": (
+                    "xiaomi://1000000001:cn@192.0.2.158"
+                    "?did=2000000002&model=chuangmi.camera.ipc019"
+                ),
+            },
+        ]
+    }
+
+    with patch(
+        "custom_components.xiaomi_go2rtc.api.Go2RtcClient._request_text",
+        _fake_request({**ROUTES, "GET /api/xiaomi?id": other}),
+    ):
+        await _setup(hass, config_entry)
+
+    registry = er.async_get(hass)
+    entries = er.async_entries_for_config_entry(registry, config_entry.entry_id)
+
+    assert len(entries) == 1
+    assert entries[0].unique_id == "2000000003"
+
+
+async def test_an_existing_stream_is_reused_by_did(
+    hass: HomeAssistant, config_entry: MockConfigEntry
+) -> None:
+    """A camera go2rtc already serves keeps its stream.
+
+    The stream may be called something else entirely. The camera is found by
+    its did, so no second direct connection to the same camera is created.
+    """
+    coordinator = await _setup(hass, config_entry)
+
+    existing = {
+        "kitchen_cam": [
+            "xiaomi://192.0.2.161?sign=resolved",
+            "xiaomi://1000000001:cn@192.0.2.161?did=2000000003",
+        ]
+    }
+
+    with patch.object(
+        coordinator.client, "get_config", return_value={"streams": existing}
+    ):
+        with patch.object(coordinator.client, "set_stream_sources") as set_sources:
+            await coordinator.async_refresh()
+
+    set_sources.assert_not_called()
+    assert coordinator.cameras[0][ATTR_STREAM_NAME] == "kitchen_cam"
+
+
+async def test_a_stream_of_another_camera_is_not_touched(
+    hass: HomeAssistant, config_entry: MockConfigEntry
+) -> None:
+    """A stream this integration did not create is never deleted."""
+    coordinator = await _setup(hass, config_entry)
+
+    # the stream was already there, so the integration did not create it
+    coordinator.created_streams.discard("xiaomi_cam2000000003")
+
+    with patch.object(coordinator.client, "delete_stream") as delete_stream:
+        await coordinator.remove_camera("xiaomi_cam2000000003")
+
+    delete_stream.assert_not_called()
+
+
+async def test_a_created_stream_is_removed(
+    hass: HomeAssistant, config_entry: MockConfigEntry
+) -> None:
+    """A stream this integration created is deleted again."""
+    coordinator = await _setup(hass, config_entry)
+
+    with patch.object(coordinator.client, "delete_stream") as delete_stream:
+        await coordinator.remove_camera("xiaomi_cam2000000003")
+
+    delete_stream.assert_called_once_with("xiaomi_cam2000000003")

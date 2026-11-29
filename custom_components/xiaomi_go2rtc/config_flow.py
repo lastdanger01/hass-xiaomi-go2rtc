@@ -91,14 +91,33 @@ class XiaomiGo2RtcConfigFlow(ConfigFlow, domain=DOMAIN):
         return self._client
 
     async def _list_cameras(self) -> list[XiaomiCamera]:
-        """Return the cameras of the Xiaomi account go2rtc is logged in to."""
+        """Return the cameras of every Xiaomi account go2rtc holds a token for.
+
+        go2rtc can hold the tokens of more than one Xiaomi account. The
+        cameras of all of them are collected, and a camera that shows up
+        twice is only listed once.
+        """
         client = self._get_client()
         users = await client.list_xiaomi_users()
         if not users:
             return []
-        return await client.list_xiaomi_cameras(
-            users[0], self._data.get(CONF_REGION, DEFAULT_REGION)
-        )
+
+        region = self._data.get(CONF_REGION, DEFAULT_REGION)
+        cameras: list[XiaomiCamera] = []
+        seen: set[str] = set()
+        for user_id in users:
+            try:
+                found = await client.list_xiaomi_cameras(user_id, region)
+            except Go2RtcError as err:
+                _LOGGER.warning("Cannot list the cameras of %s: %s", user_id, err)
+                continue
+            for camera in found:
+                key = camera.did or camera.url
+                if key in seen:
+                    continue
+                seen.add(key)
+                cameras.append(camera)
+        return cameras
 
     # --- steps --------------------------------------------------------------
 
@@ -292,25 +311,33 @@ class XiaomiGo2RtcConfigFlow(ConfigFlow, domain=DOMAIN):
     ) -> ConfigFlowResult:
         """Reconfigure the go2rtc address."""
         errors: dict[str, str] = {}
+        entry = self._get_reconfigure_entry()
 
         if user_input is not None:
-            self._data = dict(self._data)
-            self._data.update(user_input)
+            data = dict(entry.data)
+            data.update(user_input)
+            self._data = data
             self._client = None
             try:
                 await self._get_client().get_version()
             except Go2RtcError:
                 errors["base"] = "cannot_connect"
             else:
-                return self.async_update_reload_and_abort(
-                    self._get_reconfigure_entry(),
-                    data=self._data,
-                )
+                # The camera selection stays as it is: it is not part of this
+                # form, and dropping it would remove the cameras.
+                return self.async_update_reload_and_abort(entry, data=data)
+
+        current = {
+            CONF_GO2RTC_URL: entry.data.get(CONF_GO2RTC_URL, DEFAULT_GO2RTC_URL),
+            CONF_REGION: entry.data.get(CONF_REGION, DEFAULT_REGION),
+            CONF_RTSP_URL: entry.data.get(CONF_RTSP_URL, DEFAULT_RTSP_URL),
+            CONF_STREAM_PREFIX: entry.data.get(CONF_STREAM_PREFIX, "xiaomi_cam"),
+        }
 
         return self.async_show_form(
             step_id="reconfigure",
             data_schema=self.add_suggested_values_to_schema(
-                STEP_USER_SCHEMA, self._data
+                STEP_USER_SCHEMA, current
             ),
             errors=errors,
         )

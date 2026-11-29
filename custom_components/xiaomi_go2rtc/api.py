@@ -337,7 +337,7 @@ def _parse_field(info: str, key: str) -> str:
     return ""
 
 
-def _query_value(url: str, key: str) -> str:
+def query_value(url: str, key: str) -> str:
     """Pull one query parameter out of a go2rtc source URL."""
     _, _, query = url.partition("?")
     for part in query.split("&"):
@@ -345,6 +345,10 @@ def _query_value(url: str, key: str) -> str:
         if name == key:
             return value
     return ""
+
+
+# Kept under its old name so the existing tests keep working.
+_query_value = query_value
 
 
 def encode_captcha(captcha: bytes) -> str:
@@ -368,5 +372,6 @@ __all__ = [
     "Go2RtcError",
     "XiaomiCamera",
     "encode_captcha",
+    "query_value",
     "wait_for_go2rtc",
 ]

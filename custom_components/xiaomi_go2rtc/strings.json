@@ -64,14 +64,34 @@
   "options": {
     "step": {
       "init": {
-        "title": "選項",
+        "title": "Xiaomi go2rtc 選項",
+        "menu_options": {
+          "connection": "go2rtc 連線設定",
+          "cameras": "選相機"
+        }
+      },
+      "connection": {
+        "title": "go2rtc 連線設定",
         "data": {
           "go2rtc_url": "go2rtc API 位址",
           "region": "小米雲端區域",
           "rtsp_url": "go2rtc RTSP 位址",
           "stream_prefix": "stream 名稱前綴"
         }
+      },
+      "cameras": {
+        "title": "選相機",
+        "description": "選要留在 Home Assistant 的相機。取消勾選的相機會被移除，它的實體也會跟著消失。",
+        "data": {
+          "cameras": "相機"
+        }
       }
+    },
+    "error": {
+      "cannot_connect": "連不上 go2rtc，請確認位址與服務是否正常。",
+      "no_cameras": "這個小米帳號底下沒有找到相機。",
+      "no_camera_selected": "請至少選一台相機。",
+      "unknown": "發生未預期的錯誤。"
     }
   }
 }

@@ -17,7 +17,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .api import Go2RtcClient, Go2RtcError, XiaomiCamera
+from .api import Go2RtcClient, Go2RtcError, XiaomiCamera, query_value
 from .const import (
     ATTR_CAMERA_IP,
     ATTR_DID,
@@ -60,13 +60,46 @@ class XiaomiGo2RtcCoordinator(DataUpdateCoordinator[list[dict[str, Any]]]):
         )
         self.entry = entry
         self.session = session
-        self.go2rtc_url: str = entry.data[CONF_GO2RTC_URL]
-        self.region: str = entry.data.get(CONF_REGION) or DEFAULT_REGION
-        self.rtsp_base_url: str = entry.data.get(CONF_RTSP_URL) or DEFAULT_RTSP_URL
-        self.stream_prefix: str = entry.data.get(CONF_STREAM_PREFIX) or "xiaomi_cam"
+        self.go2rtc_url: str = self._value(CONF_GO2RTC_URL, "")
+        self.region: str = self._value(CONF_REGION, DEFAULT_REGION)
+        self.rtsp_base_url: str = self._value(CONF_RTSP_URL, DEFAULT_RTSP_URL)
+        self.stream_prefix: str = self._value(CONF_STREAM_PREFIX, "xiaomi_cam")
         self.client = Go2RtcClient.create(self.go2rtc_url, session)
         self.cameras: list[dict[str, Any]] = []
         self.ws_tasks: set[asyncio.Task] = set()
+        # Streams this integration created itself. Only those may be removed
+        # again when the user deletes a camera device.
+        self.created_streams: set[str] = set()
+
+    # --- entry values --------------------------------------------------------
+
+    def _value(self, key: str, default: str) -> str:
+        """Return one setting of the entry.
+
+        The options flow writes to entry.options, the config flow to
+        entry.data. The options win, so a change made after the setup takes
+        effect.
+        """
+        if key in self.entry.options:
+            return self.entry.options[key]
+        return self.entry.data.get(key, default)
+
+    def selected_dids(self) -> set[str]:
+        """Return the dids of the cameras the user chose.
+
+        An empty set means the user did not narrow the selection down, in
+        which case every camera of the account is used.
+        """
+        selection = self._value(CONF_CAMERAS, None)
+        if isinstance(selection, list):
+            return {
+                str(item.get("did"))
+                for item in selection
+                if isinstance(item, dict) and item.get("did")
+            }
+        return set()
+
+    # --- helpers -------------------------------------------------------------
 
     def webrtc_ws_url(self, stream_name: str) -> str:
         """Return the go2rtc WebSocket URL for one stream."""
@@ -99,6 +132,12 @@ class XiaomiGo2RtcCoordinator(DataUpdateCoordinator[list[dict[str, Any]]]):
         except Go2RtcError as err:
             raise UpdateFailed(f"cannot list the Xiaomi cameras: {err}") from err
 
+        selected = self.selected_dids()
+        if selected:
+            cloud_cameras = [
+                camera for camera in cloud_cameras if camera.did in selected
+            ]
+
         cameras = await self._sync_streams(cloud_cameras)
         self.cameras = cameras
         return cameras
@@ -108,9 +147,13 @@ class XiaomiGo2RtcCoordinator(DataUpdateCoordinator[list[dict[str, Any]]]):
     ) -> list[dict[str, Any]]:
         """Make the go2rtc streams match the cameras of the account.
 
-        A stream is only written when it is missing. Existing streams are left
-        alone: they may carry a resolved P2P signature that the refresher
-        maintains, and rewriting them would throw that signature away.
+        A camera that go2rtc already serves keeps its stream untouched: it may
+        carry a resolved P2P signature that the refresher maintains, and
+        rewriting it would throw that signature away.
+
+        A camera that go2rtc does not know yet gets a stream of its own. The
+        stream is named after the did of the camera, because an IP changes
+        while a did does not.
         """
         try:
             config = await self.client.get_config()
@@ -118,11 +161,13 @@ class XiaomiGo2RtcCoordinator(DataUpdateCoordinator[list[dict[str, Any]]]):
             raise UpdateFailed(f"cannot read the go2rtc config: {err}") from err
 
         existing = config.get("streams") or {}
+        by_did = _streams_by_did(existing)
 
         cameras: list[dict[str, Any]] = []
         for camera in cloud_cameras:
-            stream_name = self._stream_name(camera)
-            if stream_name not in existing:
+            stream_name = by_did.get(camera.did)
+            if stream_name is None:
+                stream_name = self._stream_name(camera)
                 try:
                     await self.client.set_stream_sources(stream_name, [camera.url])
                 except Go2RtcError as err:
@@ -130,6 +175,7 @@ class XiaomiGo2RtcCoordinator(DataUpdateCoordinator[list[dict[str, Any]]]):
                         "Cannot create the go2rtc stream %s: %s", stream_name, err
                     )
                     continue
+                self.created_streams.add(stream_name)
 
             cameras.append(
                 {
@@ -147,33 +193,56 @@ class XiaomiGo2RtcCoordinator(DataUpdateCoordinator[list[dict[str, Any]]]):
     def _stream_name(self, camera: XiaomiCamera) -> str:
         """Return the go2rtc stream name of one camera.
 
-        The IP is only used to make the name readable. The identity of a
-        camera is its did, because a camera changes its IP over time.
+        The did is the identity of a camera; its IP changes over time, so it
+        must not be part of the name.
         """
-        if camera.ip:
-            suffix = camera.ip.rsplit(".", 1)[-1]
-            if suffix.isdigit():
-                return f"{self.stream_prefix}{suffix}"
         if camera.did:
             return f"{self.stream_prefix}{camera.did}"
         return f"{self.stream_prefix}_camera"
 
-    async def add_camera(self, camera: XiaomiCamera) -> str:
-        """Add one camera to go2rtc and return its stream name."""
-        stream_name = self._stream_name(camera)
-        await self.client.set_stream_sources(stream_name, [camera.url])
-        return stream_name
-
     async def remove_camera(self, stream_name: str) -> None:
-        """Remove one camera's stream from go2rtc."""
+        """Remove a stream this integration created itself.
+
+        A stream that go2rtc already had before is left alone: something else
+        may be using it.
+        """
+        if stream_name not in self.created_streams:
+            _LOGGER.debug(
+                "Keeping the go2rtc stream %s, this integration did not create it",
+                stream_name,
+            )
+            return
         with suppress(Go2RtcError):
             await self.client.delete_stream(stream_name)
+        self.created_streams.discard(stream_name)
 
     async def close(self) -> None:
         """Release everything the coordinator holds."""
         for task in list(self.ws_tasks):
             task.cancel()
         self.ws_tasks.clear()
+
+
+def _streams_by_did(streams: dict[str, Any]) -> dict[str, str]:
+    """Map every did that appears in a source to the stream that serves it.
+
+    A camera that go2rtc already knows is found this way, whatever the stream
+    is called. That keeps a second direct connection to the same camera from
+    being created.
+    """
+    found: dict[str, str] = {}
+    for name, sources in streams.items():
+        if isinstance(sources, str):
+            sources = [sources]
+        if not isinstance(sources, list):
+            continue
+        for source in sources:
+            if not isinstance(source, str):
+                continue
+            did = query_value(source, "did")
+            if did and did not in found:
+                found[did] = name
+    return found
 
 
 def _timedelta(seconds: int) -> Any:
