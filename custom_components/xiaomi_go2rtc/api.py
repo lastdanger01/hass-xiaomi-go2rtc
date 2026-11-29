@@ -100,6 +100,7 @@ class XiaomiStream:
     model: str = ""
     ip: str = ""
     source: str = ""
+    transcoded: bool = False
 
 
 @dataclass
@@ -221,39 +222,61 @@ class Go2RtcClient:
         created for the cameras of the Xiaomi account. No Xiaomi account is
         needed to see them, because the addressing lives in the stream
         sources themselves.
+
+        One entry per camera. When go2rtc also serves a transcoded version of
+        a camera, that one is preferred: a camera that speaks H.265 cannot
+        be shown in a browser, and the transcoded stream is the one that
+        works there.
         """
         config = await self.get_config()
         streams = config.get("streams") or {}
         if not isinstance(streams, dict):
             return []
 
-        found: list[XiaomiStream] = []
-        seen: set[str] = set()
+        # The did of every camera, and the stream that dials it.
+        base: dict[str, str] = {}
+        details: dict[str, dict[str, str]] = {}
         for name, sources in streams.items():
-            if isinstance(sources, str):
-                sources = [sources]
-            if not isinstance(sources, list):
-                continue
-            for source in sources:
+            for source in _as_list(sources):
                 if not isinstance(source, str) or "xiaomi://" not in source:
                     continue
                 did = query_value(source, "did")
-                model = query_value(source, "model")
-                ip = _host_of(source)
-                key = did or f"{name}:{ip}"
-                if key in seen:
+                if not did or did in base:
                     continue
-                seen.add(key)
-                found.append(
-                    XiaomiStream(
-                        name=name,
-                        did=did,
-                        model=model,
-                        ip=ip,
-                        source=source,
-                    )
+                base[did] = name
+                details[did] = {
+                    "model": query_value(source, "model"),
+                    "ip": _host_of(source),
+                    "source": source,
+                }
+
+        # A transcoded stream points at the stream it transcodes. That makes
+        # it a better choice for a browser than the original.
+        preferred = dict(base)
+        for name, sources in streams.items():
+            for source in _as_list(sources):
+                if not isinstance(source, str) or "ffmpeg:" not in source:
+                    continue
+                origin = _transcode_origin(source)
+                if not origin:
+                    continue
+                for did, base_name in base.items():
+                    if base_name == origin:
+                        preferred[did] = name
+
+        found: list[XiaomiStream] = []
+        for did, base_name in base.items():
+            info = details[did]
+            found.append(
+                XiaomiStream(
+                    name=preferred[did],
+                    did=did,
+                    model=info["model"],
+                    ip=info["ip"],
+                    source=info["source"],
+                    transcoded=preferred[did] != base_name,
                 )
-                break
+            )
         return found
 
     async def set_stream_sources(self, name: str, sources: list[str]) -> None:
@@ -392,6 +415,32 @@ def _parse_field(info: str, key: str) -> str:
         if name.strip().lower() == key:
             return value.strip()
     return ""
+
+
+def _as_list(sources: Any) -> list[Any]:
+    """Return the sources of a stream as a list."""
+    if isinstance(sources, str):
+        return [sources]
+    if isinstance(sources, list):
+        return sources
+    return []
+
+
+def _transcode_origin(source: str) -> str:
+    """Return the stream a transcoding source reads from.
+
+    A transcoded stream looks like
+    ``ffmpeg:rtsp://127.0.0.1:8554/xiaomi_cam158#video=h264#audio=aac``.
+    The name of the stream it reads from is the last path element before the
+    fragment.
+    """
+    body = source.split("ffmpeg:", 1)[-1]
+    body = body.split("#", 1)[0]
+    _, _, path = body.partition("://")
+    _, _, path = path.partition("/")
+    path = path.split("?", 1)[0]
+    name = path.rsplit("/", 1)[-1]
+    return name or ""
 
 
 def _host_of(source: str) -> str:

@@ -104,18 +104,22 @@ class XiaomiGo2RtcCoordinator(DataUpdateCoordinator[list[dict[str, Any]]]):
     def selected_stream_names(self) -> set[str]:
         """Return the go2rtc stream names the user chose.
 
-        Read only mode picks streams instead of cameras, because it never
-        talks to the Xiaomi cloud and therefore has no camera list to pick
-        from.
+        Only an explicit ``stream_name`` counts. The ``name`` of a camera is
+        the name the Xiaomi app gives it, and that is not the name of a
+        go2rtc stream, so it must not be used for the comparison.
+
+        A selection that was made in normal mode carries no ``stream_name``
+        at all. Those cameras are matched by their did instead, see
+        :meth:`selected_dids`.
         """
         selection = self._value(CONF_CAMERAS, None)
         if isinstance(selection, list):
             names = {
-                str(item.get("stream_name") or item.get("name"))
+                str(item.get("stream_name"))
                 for item in selection
-                if isinstance(item, dict)
+                if isinstance(item, dict) and item.get("stream_name")
             }
-            return {name for name in names if name}
+            return names
         return set()
 
     # --- helpers -------------------------------------------------------------
@@ -184,9 +188,19 @@ class XiaomiGo2RtcCoordinator(DataUpdateCoordinator[list[dict[str, Any]]]):
             _LOGGER.debug("go2rtc serves no Xiaomi stream, keeping the current cameras")
             return self.cameras
 
-        selected = self.selected_stream_names()
-        if selected:
-            streams = [stream for stream in streams if stream.name in selected]
+        selected_names = self.selected_stream_names()
+        selected_dids = self.selected_dids()
+        if selected_names or selected_dids:
+            # A camera is kept when either the did or the stream name matches.
+            # A selection that was made in normal mode only carries the did,
+            # a selection that was made in read only mode carries the stream
+            # name. Both have to keep working, because the mode can be
+            # switched after the setup.
+            streams = [
+                stream
+                for stream in streams
+                if stream.name in selected_names or stream.did in selected_dids
+            ]
 
         cameras = [_read_only_camera(stream) for stream in streams]
         self.cameras = cameras
@@ -282,6 +296,32 @@ class XiaomiGo2RtcCoordinator(DataUpdateCoordinator[list[dict[str, Any]]]):
         self.ws_tasks.clear()
 
 
+def _as_list(sources: Any) -> list[Any]:
+    """Return the sources of a stream as a list."""
+    if isinstance(sources, str):
+        return [sources]
+    if isinstance(sources, list):
+        return sources
+    return []
+
+
+def _transcode_origin(source: str) -> str:
+    """Return the stream a transcoding source reads from.
+
+    A transcoded stream looks like
+    ``ffmpeg:rtsp://127.0.0.1:8554/xiaomi_cam158#video=h264#audio=aac``.
+    The name of the stream it reads from is the last path element before the
+    fragment.
+    """
+    body = source.split("ffmpeg:", 1)[-1]
+    body = body.split("#", 1)[0]
+    _, _, path = body.partition("://")
+    _, _, path = path.partition("/")
+    path = path.split("?", 1)[0]
+    name = path.rsplit("/", 1)[-1]
+    return name or ""
+
+
 def _read_only_camera(stream: XiaomiStream) -> dict[str, Any]:
     """Turn one existing go2rtc stream into a camera description.
 
@@ -305,19 +345,33 @@ def _streams_by_did(streams: dict[str, Any]) -> dict[str, str]:
     A camera that go2rtc already knows is found this way, whatever the stream
     is called. That keeps a second direct connection to the same camera from
     being created.
+
+    When go2rtc also serves a transcoded version of a camera, that one wins.
+    A camera that speaks H.265 cannot be shown in a browser, and the
+    transcoded stream is the one that works there.
     """
-    found: dict[str, str] = {}
+    base: dict[str, str] = {}
     for name, sources in streams.items():
-        if isinstance(sources, str):
-            sources = [sources]
-        if not isinstance(sources, list):
-            continue
-        for source in sources:
+        for source in _as_list(sources):
             if not isinstance(source, str):
                 continue
             did = query_value(source, "did")
-            if did and did not in found:
-                found[did] = name
+            if did and did not in base:
+                base[did] = name
+
+    # A transcoding stream reads from the stream it transcodes. That makes it
+    # a better choice for a browser than the original.
+    found = dict(base)
+    for name, sources in streams.items():
+        for source in _as_list(sources):
+            if not isinstance(source, str) or "ffmpeg:" not in source:
+                continue
+            origin = _transcode_origin(source)
+            if not origin:
+                continue
+            for did, base_name in base.items():
+                if base_name == origin:
+                    found[did] = name
     return found
 
 

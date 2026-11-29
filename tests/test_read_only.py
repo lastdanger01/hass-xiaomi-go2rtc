@@ -322,3 +322,158 @@ async def test_normal_mode_still_uses_the_cloud(
     ) as list_cameras:
         await client.list_xiaomi_cameras("1000000001", "cn")
         list_cameras.assert_called_once()
+
+
+async def test_read_only_keeps_a_selection_made_in_normal_mode(
+    hass: HomeAssistant,
+) -> None:
+    """A camera picked in normal mode survives a switch to read only mode.
+
+    The selection of normal mode carries the did and the name the Xiaomi
+    app gives the camera. The name is not a stream name, so it must not be
+    used to match the streams: that would drop every camera.
+    """
+    from custom_components.xiaomi_go2rtc.coordinator import (
+        XiaomiGo2RtcCoordinator,
+    )
+
+    class FakeEntry:
+        """A config entry that was set up in normal mode."""
+
+        data = {
+            "go2rtc_url": "http://192.0.2.42:1984",
+            "cameras": [
+                {
+                    "name": "客廳摄像机",
+                    "url": "xiaomi://1000000001:cn@192.0.2.161?did=259917631",
+                    "ip": "192.0.2.161",
+                    "did": "259917631",
+                    "model": "mijia.camera.v3",
+                },
+                {
+                    "name": "摄像机2",
+                    "url": "xiaomi://1000000001:cn@192.0.2.158?did=2000000002",
+                    "ip": "192.0.2.158",
+                    "did": "2000000002",
+                    "model": "chuangmi.camera.ipc019",
+                },
+            ],
+        }
+        options = {"read_only": True}
+
+    coordinator = XiaomiGo2RtcCoordinator.__new__(XiaomiGo2RtcCoordinator)
+    coordinator.entry = FakeEntry()
+
+    # The camera names are not stream names, so they must not be used.
+    assert coordinator.selected_stream_names() == set()
+    # The dids are what identifies the cameras.
+    assert coordinator.selected_dids() == {"259917631", "2000000002"}
+
+
+async def test_read_only_keeps_the_cameras_of_a_normal_selection(
+    hass: HomeAssistant,
+) -> None:
+    """The cameras of a normal mode selection still show up in read only mode."""
+    from custom_components.xiaomi_go2rtc.coordinator import (
+        XiaomiGo2RtcCoordinator,
+    )
+
+    class FakeEntry:
+        """A config entry that was set up in normal mode."""
+
+        data = {
+            "go2rtc_url": "http://192.0.2.42:1984",
+            "cameras": [
+                {
+                    "name": "客廳摄像机",
+                    "url": "xiaomi://1000000001:cn@192.0.2.161?did=259917631",
+                    "ip": "192.0.2.161",
+                    "did": "259917631",
+                    "model": "mijia.camera.v3",
+                }
+            ],
+        }
+        options = {"read_only": True}
+
+    coordinator = XiaomiGo2RtcCoordinator.__new__(XiaomiGo2RtcCoordinator)
+    coordinator.entry = FakeEntry()
+
+    from custom_components.xiaomi_go2rtc.api import Go2RtcClient
+
+    client = Go2RtcClient.create("http://192.0.2.42:1984", None)
+    with patch.object(
+        Go2RtcClient,
+        "get_config",
+        return_value={
+            "streams": {
+                "xiaomi_cam161": [
+                    "xiaomi://1000000001:cn@192.0.2.161?did=259917631"
+                ],
+                "xiaomi_cam158": [
+                    "xiaomi://1000000001:cn@192.0.2.158?did=2000000002"
+                ],
+            }
+        },
+    ):
+        streams = await client.list_xiaomi_streams()
+
+    selected_names = coordinator.selected_stream_names()
+    selected_dids = coordinator.selected_dids()
+    kept = [
+        stream
+        for stream in streams
+        if stream.name in selected_names or stream.did in selected_dids
+    ]
+    # The camera that was picked stays, the other one is dropped.
+    assert [stream.name for stream in kept] == ["xiaomi_cam161"]
+
+
+async def test_the_transcoded_stream_wins_over_the_original() -> None:
+    """A camera that speaks H.265 is served by the transcoded stream.
+
+    The original stream of the camera is H.265 and a browser cannot show
+    that, so the transcoded stream is the one that has to be picked.
+    """
+    from custom_components.xiaomi_go2rtc.coordinator import _streams_by_did
+
+    streams = {
+        "xiaomi_cam158": [
+            "xiaomi://1000000001:cn@192.0.2.158?did=2000000002",
+        ],
+        "xiaomi_cam158_h264": [
+            "ffmpeg:rtsp://127.0.0.1:8554/xiaomi_cam158#video=h264#audio=aac"
+        ],
+        "xiaomi_cam161": [
+            "xiaomi://1000000001:cn@192.0.2.161?did=2000000003",
+        ],
+    }
+    by_did = _streams_by_did(streams)
+    assert by_did["2000000002"] == "xiaomi_cam158_h264"
+    # A camera without a transcoded version keeps its own stream.
+    assert by_did["2000000003"] == "xiaomi_cam161"
+
+
+async def test_the_transcoded_stream_wins_in_read_only_mode() -> None:
+    """Read only mode also prefers the transcoded stream."""
+    from custom_components.xiaomi_go2rtc.api import Go2RtcClient
+
+    client = Go2RtcClient.create("http://192.0.2.42:1984", None)
+    with patch.object(
+        Go2RtcClient,
+        "get_config",
+        return_value={
+            "streams": {
+                "xiaomi_cam158": [
+                    "xiaomi://1000000001:cn@192.0.2.158?did=2000000002"
+                ],
+                "xiaomi_cam158_h264": [
+                    "ffmpeg:rtsp://127.0.0.1:8554/xiaomi_cam158#video=h264#audio=aac"
+                ],
+            }
+        },
+    ):
+        streams = await client.list_xiaomi_streams()
+
+    assert len(streams) == 1
+    assert streams[0].name == "xiaomi_cam158_h264"
+    assert streams[0].transcoded is True
