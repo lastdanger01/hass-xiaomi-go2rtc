@@ -3,12 +3,13 @@
     "step": {
       "user": {
         "title": "連到 go2rtc",
-        "description": "輸入 go2rtc 的 API 位址。小米帳號由 go2rtc 保管，這個整合不會存任何小米憑據。",
+        "description": "輸入 go2rtc 的 API 位址。小米帳號由 go2rtc 保管，這個整合不會存任何小米憑據。\n唯讀模式不需要小米帳號，也不會連小米雲端。",
         "data": {
           "go2rtc_url": "go2rtc API 位址",
           "region": "小米雲端區域",
           "rtsp_url": "go2rtc RTSP 位址",
-          "stream_prefix": "stream 名稱前綴"
+          "stream_prefix": "stream 名稱前綴",
+          "read_only": "唯讀模式（不直連相機）"
         }
       },
       "login": {
@@ -46,14 +47,22 @@
           "go2rtc_url": "go2rtc API 位址",
           "region": "小米雲端區域",
           "rtsp_url": "go2rtc RTSP 位址",
-          "stream_prefix": "stream 名稱前綴"
+          "stream_prefix": "stream 名稱前綴",
+          "read_only": "唯讀模式（不直連相機）"
+        }
+      },
+      "streams": {
+        "title": "選要讀取的 stream",
+        "description": "選 go2rtc 已經有的小米 stream。這個整合只會讀取它們，不會建立或刪除。",
+        "data": {
+          "cameras": "stream"
         }
       }
     },
     "error": {
       "cannot_connect": "連不上 go2rtc，請確認位址與服務是否正常。",
       "login_failed": "小米登入失敗，請檢查帳號與密碼。",
-      "no_cameras": "這個小米帳號底下沒有找到相機。",
+      "no_cameras": "這個小米帳號底下沒有找到相機，或 go2rtc 沒有小米 stream。",
       "no_camera_selected": "請至少選一台相機。",
       "unknown": "發生未預期的錯誤。"
     },
@@ -76,12 +85,13 @@
           "go2rtc_url": "go2rtc API 位址",
           "region": "小米雲端區域",
           "rtsp_url": "go2rtc RTSP 位址",
-          "stream_prefix": "stream 名稱前綴"
+          "stream_prefix": "stream 名稱前綴",
+          "read_only": "唯讀模式（不直連相機）"
         }
       },
       "cameras": {
         "title": "選相機",
-        "description": "選要留在 Home Assistant 的相機。取消勾選的相機會被移除，它的實體也會跟著消失。",
+        "description": "選要留在 Home Assistant 的相機。取消勾選的相機會被移除，它的實體也會跟著消失。\n唯讀模式下這裡列出的是 go2rtc 已經有的 stream。",
         "data": {
           "cameras": "相機"
         }
@@ -89,7 +99,7 @@
     },
     "error": {
       "cannot_connect": "連不上 go2rtc，請確認位址與服務是否正常。",
-      "no_cameras": "這個小米帳號底下沒有找到相機。",
+      "no_cameras": "這個小米帳號底下沒有找到相機，或 go2rtc 沒有小米 stream。",
       "no_camera_selected": "請至少選一台相機。",
       "unknown": "發生未預期的錯誤。"
     }

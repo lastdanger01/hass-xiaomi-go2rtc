@@ -17,7 +17,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .api import Go2RtcClient, Go2RtcError, XiaomiCamera, query_value
+from .api import Go2RtcClient, Go2RtcError, XiaomiCamera, XiaomiStream, query_value
 from .const import (
     ATTR_CAMERA_IP,
     ATTR_DID,
@@ -27,6 +27,7 @@ from .const import (
     ATTR_XIAOMI_NAME,
     CONF_CAMERAS,
     CONF_GO2RTC_URL,
+    CONF_READ_ONLY,
     CONF_REGION,
     CONF_RTSP_URL,
     CONF_STREAM_PREFIX,
@@ -64,6 +65,7 @@ class XiaomiGo2RtcCoordinator(DataUpdateCoordinator[list[dict[str, Any]]]):
         self.region: str = self._value(CONF_REGION, DEFAULT_REGION)
         self.rtsp_base_url: str = self._value(CONF_RTSP_URL, DEFAULT_RTSP_URL)
         self.stream_prefix: str = self._value(CONF_STREAM_PREFIX, "xiaomi_cam")
+        self.read_only: bool = bool(self._value(CONF_READ_ONLY, False))
         self.client = Go2RtcClient.create(self.go2rtc_url, session)
         self.cameras: list[dict[str, Any]] = []
         self.ws_tasks: set[asyncio.Task] = set()
@@ -99,6 +101,23 @@ class XiaomiGo2RtcCoordinator(DataUpdateCoordinator[list[dict[str, Any]]]):
             }
         return set()
 
+    def selected_stream_names(self) -> set[str]:
+        """Return the go2rtc stream names the user chose.
+
+        Read only mode picks streams instead of cameras, because it never
+        talks to the Xiaomi cloud and therefore has no camera list to pick
+        from.
+        """
+        selection = self._value(CONF_CAMERAS, None)
+        if isinstance(selection, list):
+            names = {
+                str(item.get("stream_name") or item.get("name"))
+                for item in selection
+                if isinstance(item, dict)
+            }
+            return {name for name in names if name}
+        return set()
+
     # --- helpers -------------------------------------------------------------
 
     def webrtc_ws_url(self, stream_name: str) -> str:
@@ -116,6 +135,9 @@ class XiaomiGo2RtcCoordinator(DataUpdateCoordinator[list[dict[str, Any]]]):
 
     async def _async_update_data(self) -> list[dict[str, Any]]:
         """Refresh the camera list and the go2rtc streams."""
+        if self.read_only:
+            return await self._async_update_data_read_only()
+
         try:
             users = await self.client.list_xiaomi_users()
         except Go2RtcError as err:
@@ -139,6 +161,34 @@ class XiaomiGo2RtcCoordinator(DataUpdateCoordinator[list[dict[str, Any]]]):
             ]
 
         cameras = await self._sync_streams(cloud_cameras)
+        self.cameras = cameras
+        return cameras
+
+    async def _async_update_data_read_only(self) -> list[dict[str, Any]]:
+        """Refresh the camera list in read only mode.
+
+        Read only mode never touches the Xiaomi cloud and never writes to
+        go2rtc. It only looks at the streams that go2rtc already serves and
+        points Home Assistant at them.
+
+        That is what makes a second Home Assistant safe: the camera keeps
+        its single direct session on the go2rtc that owns it, and the other
+        Home Assistant pulls the picture over RTSP.
+        """
+        try:
+            streams = await self.client.list_xiaomi_streams()
+        except Go2RtcError as err:
+            raise UpdateFailed(f"cannot read the go2rtc streams: {err}") from err
+
+        if not streams:
+            _LOGGER.debug("go2rtc serves no Xiaomi stream, keeping the current cameras")
+            return self.cameras
+
+        selected = self.selected_stream_names()
+        if selected:
+            streams = [stream for stream in streams if stream.name in selected]
+
+        cameras = [_read_only_camera(stream) for stream in streams]
         self.cameras = cameras
         return cameras
 
@@ -205,7 +255,16 @@ class XiaomiGo2RtcCoordinator(DataUpdateCoordinator[list[dict[str, Any]]]):
 
         A stream that go2rtc already had before is left alone: something else
         may be using it.
+
+        In read only mode nothing is ever removed: this integration did not
+        create the stream and does not own it.
         """
+        if self.read_only:
+            _LOGGER.debug(
+                "Read only mode keeps the go2rtc stream %s, this integration does not own it",
+                stream_name,
+            )
+            return
         if stream_name not in self.created_streams:
             _LOGGER.debug(
                 "Keeping the go2rtc stream %s, this integration did not create it",
@@ -221,6 +280,23 @@ class XiaomiGo2RtcCoordinator(DataUpdateCoordinator[list[dict[str, Any]]]):
         for task in list(self.ws_tasks):
             task.cancel()
         self.ws_tasks.clear()
+
+
+def _read_only_camera(stream: XiaomiStream) -> dict[str, Any]:
+    """Turn one existing go2rtc stream into a camera description.
+
+    The camera name is taken from the stream name, because read only mode
+    never sees the Xiaomi cloud and therefore never learns the name the
+    camera has in the app.
+    """
+    return {
+        ATTR_STREAM_NAME: stream.name,
+        ATTR_XIAOMI_NAME: stream.name,
+        ATTR_CAMERA_IP: stream.ip,
+        ATTR_DID: stream.did,
+        ATTR_MODEL: stream.model,
+        ATTR_MAC: "",
+    }
 
 
 def _streams_by_did(streams: dict[str, Any]) -> dict[str, str]:

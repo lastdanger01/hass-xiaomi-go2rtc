@@ -15,10 +15,11 @@ from homeassistant.config_entries import ConfigEntry, OptionsFlow
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-from .api import Go2RtcClient, Go2RtcError, XiaomiCamera
+from .api import Go2RtcClient, Go2RtcError, XiaomiCamera, XiaomiStream
 from .const import (
     CONF_CAMERAS,
     CONF_GO2RTC_URL,
+    CONF_READ_ONLY,
     CONF_REGION,
     CONF_RTSP_URL,
     CONF_STREAM_PREFIX,
@@ -36,6 +37,7 @@ CONNECTION_SCHEMA = vol.Schema(
         ),
         vol.Optional(CONF_RTSP_URL, default=DEFAULT_RTSP_URL): str,
         vol.Optional(CONF_STREAM_PREFIX, default="xiaomi_cam"): str,
+        vol.Optional(CONF_READ_ONLY, default=False): bool,
     }
 )
 
@@ -52,12 +54,18 @@ class XiaomiGo2RtcOptionsFlow(OptionsFlow):
         """Initialise the options flow."""
         self._entry = config_entry
         self._cameras: list[XiaomiCamera] = []
+        self._streams: list[XiaomiStream] = []
 
     def _value(self, key: str, default: Any) -> Any:
         """Return one setting of the entry, the options win."""
         if key in self._entry.options:
             return self._entry.options[key]
         return self._entry.data.get(key, default)
+
+    @property
+    def read_only(self) -> bool:
+        """Return True when this entry only reads existing go2rtc streams."""
+        return bool(self._value(CONF_READ_ONLY, False))
 
     async def _list_cameras(self) -> list[XiaomiCamera]:
         """Return the cameras of every Xiaomi account go2rtc holds a token for."""
@@ -85,6 +93,21 @@ class XiaomiGo2RtcOptionsFlow(OptionsFlow):
                 seen.add(key)
                 cameras.append(camera)
         return cameras
+
+    async def _list_streams(self) -> list[XiaomiStream]:
+        """Return the Xiaomi streams go2rtc already serves.
+
+        Read only mode picks these, because it never talks to the Xiaomi
+        cloud and has no camera list to pick from.
+        """
+        session = async_get_clientsession(self.hass)
+        client = Go2RtcClient.create(
+            self._value(CONF_GO2RTC_URL, DEFAULT_GO2RTC_URL), session
+        )
+        try:
+            return await client.list_xiaomi_streams()
+        except Go2RtcError:
+            return []
 
     def _current_selection(self) -> list[dict[str, Any]]:
         """Return the cameras that are currently selected."""
@@ -132,6 +155,9 @@ class XiaomiGo2RtcOptionsFlow(OptionsFlow):
         """Let the user pick the cameras that should be in Home Assistant."""
         errors: dict[str, str] = {}
 
+        if self.read_only:
+            return await self.async_step_streams(user_input)
+
         try:
             self._cameras = await self._list_cameras()
         except Go2RtcError:
@@ -169,6 +195,60 @@ class XiaomiGo2RtcOptionsFlow(OptionsFlow):
             if item.get("url")
         }
         default = [url for url in options if url in current] or list(options)
+
+        schema = vol.Schema(
+            {
+                vol.Required(CONF_CAMERAS, default=default): cv.multi_select(options)
+            }
+        )
+
+        return self.async_show_form(
+            step_id="cameras",
+            data_schema=schema,
+            errors=errors,
+        )
+
+
+    async def async_step_streams(
+        self, user_input: dict[str, Any] | None = None
+    ) -> Any:
+        """Let the user pick the existing go2rtc streams to read.
+
+        Read only mode picks streams instead of cameras. The streams
+        already exist, so this integration never creates or deletes one.
+        """
+        errors: dict[str, str] = {}
+
+        self._streams = await self._list_streams()
+        if not self._streams:
+            errors["base"] = "no_cameras"
+
+        if user_input is not None and self._streams:
+            selected = user_input.get(CONF_CAMERAS) or []
+            chosen = [s for s in self._streams if s.name in selected]
+            if not chosen:
+                errors["base"] = "no_camera_selected"
+            else:
+                data = dict(self._entry.options)
+                data[CONF_CAMERAS] = [
+                    {
+                        "name": stream.name,
+                        "stream_name": stream.name,
+                        "did": stream.did,
+                        "model": stream.model,
+                        "ip": stream.ip,
+                    }
+                    for stream in chosen
+                ]
+                return self.async_create_entry(title="", data=data)
+
+        options = {stream.name: stream.name for stream in self._streams}
+        current = {
+            item.get("stream_name") or item.get("name")
+            for item in self._current_selection()
+            if isinstance(item, dict)
+        }
+        default = [name for name in options if name in current] or list(options)
 
         schema = vol.Schema(
             {

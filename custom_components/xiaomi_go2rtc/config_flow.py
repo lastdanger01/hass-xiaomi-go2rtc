@@ -27,11 +27,13 @@ from .api import (
     Go2RtcClient,
     Go2RtcError,
     XiaomiCamera,
+    XiaomiStream,
     encode_captcha,
 )
 from .const import (
     CONF_CAMERAS,
     CONF_GO2RTC_URL,
+    CONF_READ_ONLY,
     CONF_REGION,
     CONF_RTSP_URL,
     CONF_STREAM_PREFIX,
@@ -52,6 +54,7 @@ STEP_USER_SCHEMA = vol.Schema(
         ),
         vol.Optional(CONF_RTSP_URL, default=DEFAULT_RTSP_URL): str,
         vol.Optional(CONF_STREAM_PREFIX, default="xiaomi_cam"): str,
+        vol.Optional(CONF_READ_ONLY, default=False): bool,
     }
 )
 
@@ -77,6 +80,7 @@ class XiaomiGo2RtcConfigFlow(ConfigFlow, domain=DOMAIN):
         self._client: Go2RtcClient | None = None
         self._data: dict[str, Any] = {}
         self._cameras: list[XiaomiCamera] = []
+        self._streams: list[XiaomiStream] = []
         self._pending_login: dict[str, str] = {}
 
     # --- helpers ------------------------------------------------------------
@@ -137,6 +141,10 @@ class XiaomiGo2RtcConfigFlow(ConfigFlow, domain=DOMAIN):
             else:
                 await self.async_set_unique_id(self._data[CONF_GO2RTC_URL])
                 self._abort_if_unique_id_configured()
+                if self._data.get(CONF_READ_ONLY):
+                    # Read only mode never talks to the Xiaomi cloud, so it
+                    # needs no Xiaomi account and no login.
+                    return await self.async_step_streams()
                 return await self.async_step_login()
 
         return self.async_show_form(
@@ -144,6 +152,61 @@ class XiaomiGo2RtcConfigFlow(ConfigFlow, domain=DOMAIN):
             data_schema=self.add_suggested_values_to_schema(
                 STEP_USER_SCHEMA, user_input or {}
             ),
+            errors=errors,
+        )
+
+    async def async_step_streams(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Let the user pick the existing go2rtc streams to read.
+
+        This is the read only path: the streams already exist, so the user
+        only chooses which of them should show up in Home Assistant.
+        """
+        errors: dict[str, str] = {}
+
+        try:
+            self._streams = await self._get_client().list_xiaomi_streams()
+        except Go2RtcError:
+            errors["base"] = "cannot_connect"
+            self._streams = []
+
+        if not self._streams and not errors:
+            errors["base"] = "no_cameras"
+
+        if user_input is not None and self._streams:
+            selected = user_input.get(CONF_CAMERAS) or []
+            chosen = [stream for stream in self._streams if stream.name in selected]
+            if not chosen:
+                errors["base"] = "no_camera_selected"
+            else:
+                data = dict(self._data)
+                data[CONF_CAMERAS] = [
+                    {
+                        "name": stream.name,
+                        "stream_name": stream.name,
+                        "did": stream.did,
+                        "model": stream.model,
+                        "ip": stream.ip,
+                    }
+                    for stream in chosen
+                ]
+                return self.async_create_entry(
+                    title=f"Xiaomi 相機 (唯讀, {len(chosen)})", data=data
+                )
+
+        options = {stream.name: stream.name for stream in self._streams}
+        schema = vol.Schema(
+            {
+                vol.Required(CONF_CAMERAS, default=list(options)): cv.multi_select(
+                    options
+                )
+            }
+        )
+
+        return self.async_show_form(
+            step_id="streams",
+            data_schema=schema,
             errors=errors,
         )
 
@@ -185,7 +248,6 @@ class XiaomiGo2RtcConfigFlow(ConfigFlow, domain=DOMAIN):
             data_schema=STEP_LOGIN_SCHEMA,
             errors=errors,
         )
-
     async def _handle_auth_error(self, err: Go2RtcAuthError) -> ConfigFlowResult:
         """Turn go2rtc's auth error into the matching step."""
         if err.captcha:

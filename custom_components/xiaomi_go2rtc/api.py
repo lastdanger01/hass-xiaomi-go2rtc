@@ -87,6 +87,21 @@ class XiaomiCamera:
         )
 
 
+@dataclass(frozen=True)
+class XiaomiStream:
+    """A Xiaomi camera that go2rtc already serves.
+
+    Read only mode works with these: the stream exists, so the Home
+    Assistant only has to point at it.
+    """
+
+    name: str
+    did: str = ""
+    model: str = ""
+    ip: str = ""
+    source: str = ""
+
+
 @dataclass
 class Go2RtcClient:
     """A thin async client for the go2rtc API."""
@@ -198,6 +213,48 @@ class Go2RtcClient:
         if isinstance(sources, str):
             return [sources]
         return list(sources)
+
+    async def list_xiaomi_streams(self) -> list["XiaomiStream"]:
+        """Return the Xiaomi streams that go2rtc already serves.
+
+        This is what read only mode works with: the streams that go2rtc
+        created for the cameras of the Xiaomi account. No Xiaomi account is
+        needed to see them, because the addressing lives in the stream
+        sources themselves.
+        """
+        config = await self.get_config()
+        streams = config.get("streams") or {}
+        if not isinstance(streams, dict):
+            return []
+
+        found: list[XiaomiStream] = []
+        seen: set[str] = set()
+        for name, sources in streams.items():
+            if isinstance(sources, str):
+                sources = [sources]
+            if not isinstance(sources, list):
+                continue
+            for source in sources:
+                if not isinstance(source, str) or "xiaomi://" not in source:
+                    continue
+                did = query_value(source, "did")
+                model = query_value(source, "model")
+                ip = _host_of(source)
+                key = did or f"{name}:{ip}"
+                if key in seen:
+                    continue
+                seen.add(key)
+                found.append(
+                    XiaomiStream(
+                        name=name,
+                        did=did,
+                        model=model,
+                        ip=ip,
+                        source=source,
+                    )
+                )
+                break
+        return found
 
     async def set_stream_sources(self, name: str, sources: list[str]) -> None:
         """Replace the sources of one stream.
@@ -337,6 +394,23 @@ def _parse_field(info: str, key: str) -> str:
     return ""
 
 
+def _host_of(source: str) -> str:
+    """Pull the host out of a go2rtc source URL.
+
+    The Xiaomi sources look like
+    ``xiaomi://<user>:<password>@<ip>?did=<did>&model=<model>``. The
+    password may contain characters that need escaping, so the host is
+    taken from the part after the last ``@``.
+    """
+    _, _, rest = source.partition("://")
+    if not rest:
+        return ""
+    _, _, host = rest.rpartition("@")
+    if not host:
+        host = rest
+    return host.split("?", 1)[0].split("/", 1)[0]
+
+
 def query_value(url: str, key: str) -> str:
     """Pull one query parameter out of a go2rtc source URL."""
     _, _, query = url.partition("?")
@@ -371,6 +445,7 @@ __all__ = [
     "Go2RtcClient",
     "Go2RtcError",
     "XiaomiCamera",
+    "XiaomiStream",
     "encode_captcha",
     "query_value",
     "wait_for_go2rtc",

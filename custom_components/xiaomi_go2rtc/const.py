@@ -15,6 +15,16 @@ CONF_CAMERAS: Final = "cameras"
 CONF_STREAM_PREFIX: Final = "stream_prefix"
 CONF_USER_ID: Final = "user_id"
 
+# Read only mode: this Home Assistant only reads streams that another
+# go2rtc already serves. It never talks to the Xiaomi cloud and never
+# creates or deletes a go2rtc stream.
+#
+# A Xiaomi camera accepts one direct session, so a second Home Assistant
+# that dials the camera itself would fight the first one. In read only mode
+# the camera stays owned by one go2rtc and the other Home Assistant pulls
+# the picture over RTSP.
+CONF_READ_ONLY: Final = "read_only"
+
 DEFAULT_REGION: Final = "cn"
 DEFAULT_GO2RTC_URL: Final = "http://localhost:1984"
 DEFAULT_RTSP_URL: Final = "rtsp://localhost:8554"
